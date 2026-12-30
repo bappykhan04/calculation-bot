@@ -254,17 +254,31 @@ def parse_lists(text):
     return results
 
 
-def save_old_list(user_id, items):
+def save_old_list(user_id, items, user=None, raw_text=None):
+    """Save the calculation and its admin submission in one transaction."""
     with get_db() as conn:
         for name, count in items:
             conn.execute("""
                 INSERT INTO old_calculations (user_id, name, lists, total)
                 VALUES (?, ?, 1, ?)
-                ON CONFLICT(user_id, name)
+                ON CONFLICT (user_id, name)
                 DO UPDATE SET
-                    lists = lists + 1,
-                    total = total + excluded.total
+                    lists = old_calculations.lists + 1,
+                    total = old_calculations.total + EXCLUDED.total
             """, (user_id, name, count))
+
+        if user is not None:
+            conn.execute("""
+                INSERT INTO submissions
+                    (user_id, first_name, username, submission_type, raw_text)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                user.id,
+                user.first_name or "Unknown",
+                user.username,
+                "OLD CALCULATION",
+                raw_text or "",
+            ))
 
 
 # =========================================================
@@ -346,7 +360,8 @@ def parse_withdrawal(text):
         return None
 
 
-def save_withdrawal(user_id, item):
+def save_withdrawal(user_id, item, user=None, raw_text=None):
+    """Save withdrawal, country rows and submission atomically."""
     with get_db() as conn:
         cursor = conn.execute("""
             INSERT INTO withdrawals
@@ -360,6 +375,8 @@ def save_withdrawal(user_id, item):
         ))
 
         withdrawal_id = cursor.lastrowid
+        if withdrawal_id is None:
+            raise RuntimeError("PostgreSQL did not return the new withdrawal ID")
 
         for country in item["countries"]:
             conn.execute("""
@@ -371,6 +388,19 @@ def save_withdrawal(user_id, item):
                 country["country"],
                 country["code"],
                 country["accounts"],
+            ))
+
+        if user is not None:
+            conn.execute("""
+                INSERT INTO submissions
+                    (user_id, first_name, username, submission_type, raw_text)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                user.id,
+                user.first_name or "Unknown",
+                user.username,
+                "WITHDRAWAL",
+                raw_text or "",
             ))
 
 
@@ -802,21 +832,6 @@ async def show_user_report(update, target_id):
     )
 
 
-def save_submission(user, submission_type, raw_text):
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO submissions
-                (user_id, first_name, username, submission_type, raw_text)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            user.id,
-            user.first_name or "Unknown",
-            user.username,
-            submission_type,
-            raw_text,
-        ))
-
-
 # =========================================================
 # BUTTONS + INCOMING LISTS
 # =========================================================
@@ -923,8 +938,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            save_withdrawal(user.id, item)
-            save_submission(user, "WITHDRAWAL", text)
+            save_withdrawal(user.id, item, user, text)
 
             await message.reply_text(
                 "✅ WITHDRAWAL LIST ADDED\n\n"
@@ -951,8 +965,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        save_old_list(user.id, items)
-        save_submission(user, "OLD CALCULATION", text)
+        save_old_list(user.id, items, user, text)
 
         await message.reply_text(
             f"✅ {len(items)} টি List যোগ হয়েছে।\n"
@@ -969,7 +982,9 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =========================================================
 
 def main():
+    logging.info("Initializing PostgreSQL database")
     init_db()
+    logging.info("PostgreSQL database initialization completed")
 
     app = Application.builder().token(TOKEN).build()
 
