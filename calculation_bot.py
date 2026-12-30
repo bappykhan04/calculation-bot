@@ -1,6 +1,10 @@
 import os
 import re
-import sqlite3
+import ssl
+from contextlib import contextmanager
+from urllib.parse import urlparse, unquote
+
+import pg8000.dbapi
 from decimal import Decimal, InvalidOperation
 
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
@@ -18,10 +22,22 @@ from telegram.ext import (
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 9293414741
-DB_NAME = "withdrawal_data.db"
+DATABASE_URL = os.getenv("DATABASE_URL")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+PORT = int(os.getenv("PORT", "10000"))
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable missing!")
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable missing!")
+
+if not WEBHOOK_SECRET:
+    raise RuntimeError("WEBHOOK_SECRET environment variable missing!")
+
+if not HOSTNAME:
+    raise RuntimeError("RENDER_EXTERNAL_HOSTNAME environment variable missing!")
 
 # =========================================================
 # KEYBOARDS
@@ -56,55 +72,120 @@ PAGE_KEYBOARD = ReplyKeyboardMarkup(
 )
 
 # =========================================================
-# DATABASE
+# DATABASE - NEON POSTGRESQL
 # =========================================================
 
+class PgCursor:
+    def __init__(self, cursor, lastrowid=None):
+        self._cursor = cursor
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class PgConnection:
+    def __init__(self, raw_connection):
+        self.raw = raw_connection
+
+    def execute(self, sql, params=()):
+        statement = sql.replace("?", "%s")
+        is_withdrawal_insert = (
+            statement.lstrip().upper().startswith("INSERT INTO WITHDRAWALS")
+            and "RETURNING" not in statement.upper()
+        )
+
+        cursor = self.raw.cursor()
+        if is_withdrawal_insert:
+            statement = statement.rstrip().rstrip(";") + " RETURNING id"
+
+        cursor.execute(statement, params)
+
+        lastrowid = None
+        if is_withdrawal_insert:
+            row = cursor.fetchone()
+            lastrowid = row[0] if row else None
+
+        return PgCursor(cursor, lastrowid)
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+    def close(self):
+        self.raw.close()
+
+
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_NAME)
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    parsed = urlparse(DATABASE_URL)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL")
+
+    raw = pg8000.dbapi.connect(
+        user=unquote(parsed.username or ""),
+        password=unquote(parsed.password or ""),
+        host=parsed.hostname,
+        port=parsed.port or 5432,
+        database=(parsed.path or "/").lstrip("/"),
+        ssl_context=ssl.create_default_context(),
+        timeout=30,
+    )
+    conn = PgConnection(raw)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
     with get_db() as conn:
-        conn.execute("""
+        cur = conn.raw.cursor()
+
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS old_calculations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id BIGINT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 name TEXT NOT NULL,
-                lists INTEGER NOT NULL DEFAULT 0,
-                total INTEGER NOT NULL DEFAULT 0,
-                UNIQUE(user_id, name)
+                lists BIGINT NOT NULL DEFAULT 0,
+                total BIGINT NOT NULL DEFAULT 0
             )
         """)
 
-        conn.execute("""
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id BIGINT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 source TEXT NOT NULL,
                 amount TEXT NOT NULL,
-                total_accounts INTEGER NOT NULL,
+                total_accounts BIGINT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        conn.execute("""
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS countries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                withdrawal_id INTEGER NOT NULL,
+                id BIGINT PRIMARY KEY,
+                withdrawal_id BIGINT NOT NULL,
                 country TEXT NOT NULL,
                 code TEXT NOT NULL,
-                accounts INTEGER NOT NULL,
-                FOREIGN KEY (withdrawal_id)
-                    REFERENCES withdrawals(id) ON DELETE CASCADE
+                accounts BIGINT NOT NULL
             )
         """)
 
-        conn.execute("""
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS submissions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id BIGINT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 first_name TEXT,
                 username TEXT,
                 submission_type TEXT NOT NULL,
@@ -113,20 +194,39 @@ def init_db():
             )
         """)
 
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS old_calculations_user_name
+            ON old_calculations(user_id, name)
+        """)
 
-def save_submission(user, submission_type, raw_text):
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO submissions
-                (user_id, first_name, username, submission_type, raw_text)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            user.id,
-            user.first_name or "Unknown",
-            user.username or "",
-            submission_type,
-            raw_text,
-        ))
+        # Attach sequences to existing imported tables and preserve current IDs.
+        for table in (
+            "old_calculations",
+            "withdrawals",
+            "countries",
+            "submissions",
+        ):
+            sequence = f"{table}_id_seq"
+
+            cur.execute(f"CREATE SEQUENCE IF NOT EXISTS {sequence}")
+
+            cur.execute(f"""
+                ALTER TABLE {table}
+                ALTER COLUMN id SET DEFAULT nextval('{sequence}')
+            """)
+
+            cur.execute(f"""
+                ALTER SEQUENCE {sequence}
+                OWNED BY {table}.id
+            """)
+
+            cur.execute(f"""
+                SELECT setval(
+                    '{sequence}',
+                    COALESCE((SELECT MAX(id) FROM {table}), 0) + 1,
+                    false
+                )
+            """)
 
 
 # =========================================================
@@ -466,6 +566,14 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     with get_db() as conn:
+        # Delete child country rows first; migrated Neon tables may not
+        # have the original SQLite foreign-key cascade constraint.
+        conn.execute("""
+            DELETE FROM countries
+            WHERE withdrawal_id IN (
+                SELECT id FROM withdrawals WHERE user_id = ?
+            )
+        """, (uid,))
         conn.execute("DELETE FROM old_calculations WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM withdrawals WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM submissions WHERE user_id = ?", (uid,))
@@ -809,7 +917,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "📊 Report: /total",
                 reply_markup=MAIN_KEYBOARD,
             )
-        except sqlite3.Error:
+        except Exception:
             await message.reply_text("❌ Database Error! Save করা যায়নি।")
 
         return
@@ -832,12 +940,12 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📊 হিসাব দেখতে /total দাও।",
             reply_markup=MAIN_KEYBOARD,
         )
-    except sqlite3.Error:
+    except Exception:
         await message.reply_text("❌ Database Error!")
 
 
 # =========================================================
-# MAIN
+# MAIN - RENDER WEBHOOK
 # =========================================================
 
 def main():
@@ -859,8 +967,15 @@ def main():
         )
     )
 
-    print("Smart Calculation Bot is running...")
-    app.run_polling()
+    print("Smart Calculation Bot is starting with Render webhook...")
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=PORT,
+        url_path="telegram",
+        webhook_url=f"https://{HOSTNAME}/telegram",
+        secret_token=WEBHOOK_SECRET,
+    )
 
 
 if __name__ == "__main__":
