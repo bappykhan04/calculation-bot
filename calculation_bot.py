@@ -1,0 +1,867 @@
+import os
+import re
+import sqlite3
+from decimal import Decimal, InvalidOperation
+
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = 9293414741
+DB_NAME = "withdrawal_data.db"
+
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable missing!")
+
+# =========================================================
+# KEYBOARDS
+# =========================================================
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("🏠 START"), KeyboardButton("🔄 RESET")],
+        [KeyboardButton("📊 TOTAL REPORT")],
+    ],
+    resize_keyboard=True,
+)
+
+ADMIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("👥 ALL USERS")],
+        [KeyboardButton("📩 ALL SUBMISSIONS")],
+        [KeyboardButton("🏷 SOURCE DETAILS")],
+        [KeyboardButton("🌍 COUNTRY DETAILS")],
+        [KeyboardButton("📊 USER WISE REPORT")],
+        [KeyboardButton("⬅️ BACK TO MENU")],
+    ],
+    resize_keyboard=True,
+)
+
+PAGE_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("⬅️ PREVIOUS PAGE"), KeyboardButton("NEXT PAGE ➡️")],
+        [KeyboardButton("⬅️ ADMIN MENU")],
+    ],
+    resize_keyboard=True,
+)
+
+# =========================================================
+# DATABASE
+# =========================================================
+
+def get_db():
+    conn = sqlite3.connect(DB_NAME)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS old_calculations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                lists INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(user_id, name)
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS withdrawals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                total_accounts INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS countries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                withdrawal_id INTEGER NOT NULL,
+                country TEXT NOT NULL,
+                code TEXT NOT NULL,
+                accounts INTEGER NOT NULL,
+                FOREIGN KEY (withdrawal_id)
+                    REFERENCES withdrawals(id) ON DELETE CASCADE
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                first_name TEXT,
+                username TEXT,
+                submission_type TEXT NOT NULL,
+                raw_text TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+def save_submission(user, submission_type, raw_text):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO submissions
+                (user_id, first_name, username, submission_type, raw_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            user.id,
+            user.first_name or "Unknown",
+            user.username or "",
+            submission_type,
+            raw_text,
+        ))
+
+
+# =========================================================
+# OLD CALCULATION PARSER
+# =========================================================
+
+def parse_lists(text):
+    results = []
+    pattern = (
+        r"(?P<name>[^\n:]+?)\s*:\s*"
+        r"(?:(?!تعداد|সংখ্যা|عدد).)*"
+        r"(?:تعداد|সংখ্যা|عدد)\s*[:：]?\s*"
+        r"(?P<count>[0-9]+)"
+    )
+
+    for match in re.finditer(pattern, text, re.DOTALL):
+        results.append((
+            match.group("name").strip(),
+            int(match.group("count")),
+        ))
+
+    return results
+
+
+def save_old_list(user_id, items):
+    with get_db() as conn:
+        for name, count in items:
+            conn.execute("""
+                INSERT INTO old_calculations (user_id, name, lists, total)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(user_id, name)
+                DO UPDATE SET
+                    lists = lists + 1,
+                    total = total + excluded.total
+            """, (user_id, name, count))
+
+
+# =========================================================
+# WITHDRAWAL PARSER
+# Supports Telegram forwarded text and captions.
+# =========================================================
+
+def parse_withdrawal(text):
+    source_match = re.search(
+        r"Source\s*[:：]\s*`?\s*([A-Za-z0-9_-]+)",
+        text,
+        re.IGNORECASE,
+    )
+
+    amount_match = re.search(
+        r"\$\s*`?\s*([0-9]+(?:\.[0-9]+)?)",
+        text,
+    )
+
+    country_header = re.search(
+        r"Country\s+details",
+        text,
+        re.IGNORECASE,
+    )
+
+    if not source_match or not amount_match or not country_header:
+        return None
+
+    country_text = text[country_header.end():]
+    country_text = re.split(
+        r"TOTAL\s+ACCOUNTS|REQUEST\s+TIME",
+        country_text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+
+    countries = []
+    country_pattern = (
+        r"\+(\d{1,4})\s+"
+        r"([^:\n]+?)\s*[:：]\s*`?\s*([0-9,]+)"
+    )
+
+    for match in re.finditer(country_pattern, country_text):
+        countries.append({
+            "code": "+" + match.group(1),
+            "country": match.group(2).strip(),
+            "accounts": int(match.group(3).replace(",", "")),
+        })
+
+    if not countries:
+        return None
+
+    account_match = re.search(
+        r"TOTAL\s+ACCOUNTS\s*[:：]\s*`?\s*([0-9,]+)",
+        text,
+        re.IGNORECASE,
+    )
+
+    try:
+        source = source_match.group(1).upper()
+        amount = Decimal(amount_match.group(1))
+
+        if account_match:
+            total_accounts = int(account_match.group(1).replace(",", ""))
+        else:
+            total_accounts = sum(item["accounts"] for item in countries)
+
+        if not amount.is_finite() or amount < 0 or total_accounts < 0:
+            return None
+
+        return {
+            "source": source,
+            "amount": amount,
+            "total_accounts": total_accounts,
+            "countries": countries,
+        }
+
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def save_withdrawal(user_id, item):
+    with get_db() as conn:
+        cursor = conn.execute("""
+            INSERT INTO withdrawals
+                (user_id, source, amount, total_accounts)
+            VALUES (?, ?, ?, ?)
+        """, (
+            user_id,
+            item["source"],
+            str(item["amount"]),
+            item["total_accounts"],
+        ))
+
+        withdrawal_id = cursor.lastrowid
+
+        for country in item["countries"]:
+            conn.execute("""
+                INSERT INTO countries
+                    (withdrawal_id, country, code, accounts)
+                VALUES (?, ?, ?, ?)
+            """, (
+                withdrawal_id,
+                country["country"],
+                country["code"],
+                country["accounts"],
+            ))
+
+
+# =========================================================
+# USER COMMANDS
+# =========================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "🧮 SMART CALCULATION BOT\n\n"
+        "📩 Send or Forward Your Lists\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📊 /total - Complete Report\n"
+        "🏷 /source - Source Wise Report\n"
+        "🌍 /country - Country Wise Report\n"
+        "🔄 /reset - Reset Your Calculations\n\n"
+        "OLD CALCULATION:\n"
+        "Name + সংখ্যা\n\n"
+        "WITHDRAWAL CALCULATION:\n"
+        "Source + Amount + Country\n\n"
+        "💾 Permanent Database Enabled",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+async def total(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+
+    with get_db() as conn:
+        old_rows = conn.execute("""
+            SELECT name, lists, total
+            FROM old_calculations
+            WHERE user_id = ?
+            ORDER BY name
+        """, (uid,)).fetchall()
+
+        withdrawals = conn.execute("""
+            SELECT source, amount, total_accounts
+            FROM withdrawals
+            WHERE user_id = ?
+            ORDER BY id
+        """, (uid,)).fetchall()
+
+        country_rows = conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts)
+            FROM countries c
+            JOIN withdrawals w ON w.id = c.withdrawal_id
+            WHERE w.user_id = ?
+            GROUP BY c.country, c.code
+            ORDER BY c.country
+        """, (uid,)).fetchall()
+
+    if not old_rows and not withdrawals:
+        await update.effective_message.reply_text(
+            "❌ কোনো হিসাব পাওয়া যায়নি।",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    report = "🧮 SMART CALCULATION REPORT\n\n"
+
+    if old_rows:
+        old_lists = sum(row[1] for row in old_rows)
+        old_total = sum(row[2] for row in old_rows)
+
+        report += "📋 OLD CALCULATION\n\n"
+        for name, lists, amount in old_rows:
+            report += (
+                f"👤 {name}\n"
+                f"📋 Lists: {lists}\n"
+                f"✅ Total: {amount}\n\n"
+            )
+
+        report += (
+            f"Old Total Lists: {old_lists}\n"
+            f"Old Grand Total: {old_total}\n\n"
+        )
+
+    if withdrawals:
+        total_accounts = sum(row[2] for row in withdrawals)
+        total_amount = sum(
+            (Decimal(row[1]) for row in withdrawals),
+            Decimal("0"),
+        )
+
+        source_map = {}
+        for source_name, amount, accounts in withdrawals:
+            if source_name not in source_map:
+                source_map[source_name] = {
+                    "lists": 0,
+                    "accounts": 0,
+                    "amount": Decimal("0"),
+                }
+
+            source_map[source_name]["lists"] += 1
+            source_map[source_name]["accounts"] += accounts
+            source_map[source_name]["amount"] += Decimal(amount)
+
+        report += "━━━━━━━━━━━━━━━━━━\n"
+        report += "💰 WITHDRAWAL CALCULATION\n\n"
+        report += (
+            f"📋 Total Lists: {len(withdrawals)}\n"
+            f"👥 Total Accounts: {total_accounts}\n"
+            f"💰 Total Amount: {total_amount:.2f} USDT\n\n"
+        )
+
+        report += "🏷 SOURCE DETAILS\n"
+        for source_name, data in sorted(source_map.items()):
+            report += (
+                f"• {source_name}: {data['lists']} Lists, "
+                f"{data['accounts']} Accounts, "
+                f"{data['amount']:.2f} USDT\n"
+            )
+
+        report += "\n🌍 COUNTRY DETAILS\n"
+        for name, code, accounts in country_rows:
+            report += f"• {name} ({code}): {accounts} Accounts\n"
+
+    # Telegram message length limit safety
+    for start_index in range(0, len(report), 3900):
+        await update.effective_message.reply_text(
+            report[start_index:start_index + 3900],
+            reply_markup=MAIN_KEYBOARD,
+        )
+
+
+async def source(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT source, COUNT(*), SUM(total_accounts)
+            FROM withdrawals
+            WHERE user_id = ?
+            GROUP BY source
+            ORDER BY source
+        """, (uid,)).fetchall()
+
+        amount_rows = conn.execute("""
+            SELECT source, amount
+            FROM withdrawals
+            WHERE user_id = ?
+        """, (uid,)).fetchall()
+
+    if not rows:
+        await update.effective_message.reply_text("❌ কোনো Source পাওয়া যায়নি।")
+        return
+
+    amount_map = {}
+    for name, amount in amount_rows:
+        amount_map[name] = amount_map.get(name, Decimal("0")) + Decimal(amount)
+
+    report = "🏷 SOURCE WISE REPORT\n\n"
+    for name, lists, accounts in rows:
+        report += (
+            f"🔹 Source: {name}\n"
+            f"📋 Lists: {lists}\n"
+            f"👥 Accounts: {accounts}\n"
+            f"💰 Amount: {amount_map[name]:.2f} USDT\n\n"
+        )
+
+    await update.effective_message.reply_text(report[:3900])
+
+
+async def country(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts),
+                   COUNT(DISTINCT c.withdrawal_id)
+            FROM countries c
+            JOIN withdrawals w ON w.id = c.withdrawal_id
+            WHERE w.user_id = ?
+            GROUP BY c.country, c.code
+            ORDER BY c.country
+        """, (uid,)).fetchall()
+
+    if not rows:
+        await update.effective_message.reply_text("❌ কোনো Country পাওয়া যায়নি।")
+        return
+
+    report = "🌍 COUNTRY WISE REPORT\n\n"
+    for name, code, accounts, lists in rows:
+        report += (
+            f"🌎 Country: {name}\n"
+            f"📞 Code: {code}\n"
+            f"📋 Lists: {lists}\n"
+            f"👥 Accounts: {accounts}\n\n"
+        )
+
+    await update.effective_message.reply_text(report[:3900])
+
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+
+    with get_db() as conn:
+        conn.execute("DELETE FROM old_calculations WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM withdrawals WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM submissions WHERE user_id = ?", (uid,))
+
+    await update.effective_message.reply_text(
+        "🔄 ALL YOUR CALCULATIONS RESET\n\n"
+        "✅ Old Calculation Cleared\n"
+        "✅ Withdrawal Calculation Cleared\n"
+        "✅ Your Submission History Cleared",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+# =========================================================
+# ADMIN FUNCTIONS
+# =========================================================
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+
+async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("⛔ Admin Access Denied.")
+        return
+
+    await update.effective_message.reply_text(
+        "🔐 ADMIN PANEL\n\nSelect an option:",
+        reply_markup=ADMIN_KEYBOARD,
+    )
+
+
+async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT user_id, MAX(first_name), MAX(username), COUNT(*)
+            FROM submissions
+            GROUP BY user_id
+            ORDER BY user_id
+        """).fetchall()
+
+    if not rows:
+        await update.effective_message.reply_text("এখনো কোনো submission পাওয়া যায়নি।")
+        return
+
+    report = f"👥 ALL USERS: {len(rows)}\n\n"
+    for uid, name, username, count in rows:
+        report += (
+            f"👤 {name or 'Unknown'}\n"
+            f"🆔 ID: {uid}\n"
+            f"Username: @{username if username else 'None'}\n"
+            f"Submissions: {count}\n\n"
+        )
+
+    for index in range(0, len(report), 3900):
+        await update.effective_message.reply_text(
+            report[index:index + 3900],
+            reply_markup=ADMIN_KEYBOARD,
+        )
+
+
+async def admin_submissions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    context.user_data["admin_page"] = 0
+    await show_submission_page(update, context)
+
+
+async def show_submission_page(update, context):
+    page = context.user_data.get("admin_page", 0)
+    offset = page * 5
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT id, user_id, first_name, username,
+                   submission_type, raw_text, created_at
+            FROM submissions
+            ORDER BY id DESC
+            LIMIT 5 OFFSET ?
+        """, (offset,)).fetchall()
+
+        total_count = conn.execute(
+            "SELECT COUNT(*) FROM submissions"
+        ).fetchone()[0]
+
+    if not rows:
+        await update.effective_message.reply_text(
+            "এই পৃষ্ঠায় আর কোনো submission নেই।",
+            reply_markup=PAGE_KEYBOARD,
+        )
+        return
+
+    report = (
+        f"📩 ALL SUBMISSIONS\n"
+        f"Page: {page + 1}\n"
+        f"Total Records: {total_count}\n\n"
+    )
+
+    for sid, uid, name, username, kind, raw, created in rows:
+        report += (
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Record: #{sid}\n"
+            f"User: {name or 'Unknown'}\n"
+            f"User ID: {uid}\n"
+            f"Username: @{username if username else 'None'}\n"
+            f"Type: {kind}\n"
+            f"Date: {created}\n\n"
+            f"SUBMITTED LIST:\n{raw[:500]}\n\n"
+        )
+
+    await update.effective_message.reply_text(
+        report[:3900],
+        reply_markup=PAGE_KEYBOARD,
+    )
+
+
+async def admin_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT source, COUNT(*), SUM(total_accounts), SUM(CAST(amount AS REAL))
+            FROM withdrawals
+            GROUP BY source
+            ORDER BY source
+        """).fetchall()
+
+    if not rows:
+        await update.effective_message.reply_text("কোনো Source data নেই।")
+        return
+
+    report = "🏷 ALL SOURCE DETAILS\n\n"
+    for name, lists, accounts, amount in rows:
+        report += (
+            f"Source: {name}\n"
+            f"Lists: {lists}\n"
+            f"Accounts: {accounts}\n"
+            f"Amount: {amount or 0:.2f} USDT\n\n"
+        )
+
+    await update.effective_message.reply_text(report[:3900])
+
+
+async def admin_countries(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts)
+            FROM countries c
+            JOIN withdrawals w ON w.id = c.withdrawal_id
+            GROUP BY c.country, c.code
+            ORDER BY c.country
+        """).fetchall()
+
+    if not rows:
+        await update.effective_message.reply_text("কোনো Country data নেই।")
+        return
+
+    report = "🌍 ALL COUNTRY DETAILS\n\n"
+    for name, code, accounts in rows:
+        report += (
+            f"Country: {name}\n"
+            f"Code: {code}\n"
+            f"Accounts: {accounts}\n\n"
+        )
+
+    await update.effective_message.reply_text(report[:3900])
+
+
+async def admin_user_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    context.user_data["waiting_user_id"] = True
+    await update.effective_message.reply_text(
+        "যে User-এর রিপোর্ট দেখতে চাও তার Telegram Numeric ID পাঠাও।",
+        reply_markup=ADMIN_KEYBOARD,
+    )
+
+
+async def show_user_report(update, target_id):
+    with get_db() as conn:
+        old_total = conn.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total), 0)
+            FROM old_calculations WHERE user_id = ?
+        """, (target_id,)).fetchone()
+
+        withdrawal = conn.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total_accounts), 0),
+                   COALESCE(SUM(CAST(amount AS REAL)), 0)
+            FROM withdrawals WHERE user_id = ?
+        """, (target_id,)).fetchone()
+
+        profile = conn.execute("""
+            SELECT first_name, username
+            FROM submissions
+            WHERE user_id = ?
+            ORDER BY id DESC LIMIT 1
+        """, (target_id,)).fetchone()
+
+    report = (
+        "👤 USER WISE REPORT\n\n"
+        f"User ID: {target_id}\n"
+        f"Name: {profile[0] if profile else 'Unknown'}\n"
+        f"Username: @{profile[1] if profile and profile[1] else 'None'}\n\n"
+        f"Old Calculation Records: {old_total[0]}\n"
+        f"Old Grand Total: {old_total[1]}\n\n"
+        f"Withdrawal Lists: {withdrawal[0]}\n"
+        f"Withdrawal Accounts: {withdrawal[1]}\n"
+        f"Withdrawal Amount: {withdrawal[2]:.2f} USDT\n"
+    )
+
+    await update.effective_message.reply_text(
+        report,
+        reply_markup=ADMIN_KEYBOARD,
+    )
+
+
+# =========================================================
+# BUTTONS + INCOMING LISTS
+# =========================================================
+
+async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user = update.effective_user
+
+    if not message or not user:
+        return
+
+    text = message.text or message.caption or ""
+    command = text.strip()
+
+    # Main menu buttons
+    if command == "🏠 START":
+        await start(update, context)
+        return
+
+    if command == "🔄 RESET":
+        await reset(update, context)
+        return
+
+    if command == "📊 TOTAL REPORT":
+        await total(update, context)
+        return
+
+    # Admin menu buttons
+    if command == "⬅️ BACK TO MENU":
+        if is_admin(user.id):
+            await start(update, context)
+            await admin(update, context)
+        else:
+            await start(update, context)
+        return
+
+    if command == "👥 ALL USERS":
+        await admin_users(update, context)
+        return
+
+    if command == "📩 ALL SUBMISSIONS":
+        await admin_submissions(update, context)
+        return
+
+    if command == "🏷 SOURCE DETAILS":
+        await admin_sources(update, context)
+        return
+
+    if command == "🌍 COUNTRY DETAILS":
+        await admin_countries(update, context)
+        return
+
+    if command == "📊 USER WISE REPORT":
+        await admin_user_report(update, context)
+        return
+
+    if command == "⬅️ ADMIN MENU":
+        await admin(update, context)
+        return
+
+    if command == "NEXT PAGE ➡️":
+        if is_admin(user.id):
+            context.user_data["admin_page"] = (
+                context.user_data.get("admin_page", 0) + 1
+            )
+            await show_submission_page(update, context)
+        return
+
+    if command == "⬅️ PREVIOUS PAGE":
+        if is_admin(user.id):
+            context.user_data["admin_page"] = max(
+                0, context.user_data.get("admin_page", 0) - 1
+            )
+            await show_submission_page(update, context)
+        return
+
+    # Admin asks for a user's numeric ID
+    if context.user_data.get("waiting_user_id"):
+        if not is_admin(user.id):
+            return
+
+        if not command.isdigit():
+            await message.reply_text("সঠিক Numeric ID পাঠাও।")
+            return
+
+        context.user_data["waiting_user_id"] = False
+        await show_user_report(update, int(command))
+        return
+
+    # Ignore empty messages and unrelated media
+    if not text:
+        await message.reply_text("❌ Text পাওয়া যায়নি।")
+        return
+
+    # Withdrawal list
+    if re.search(r"Source\s*[:：]", text, re.IGNORECASE):
+        item = parse_withdrawal(text)
+
+        if not item:
+            await message.reply_text(
+                "❌ Withdrawal List বুঝতে পারিনি!\n"
+                "Source, Amount এবং Country details পরীক্ষা করো।"
+            )
+            return
+
+        try:
+            save_withdrawal(user.id, item)
+            save_submission(user, "WITHDRAWAL", text)
+
+            await message.reply_text(
+                "✅ WITHDRAWAL LIST ADDED\n\n"
+                f"🏷 Source: {item['source']}\n"
+                f"👥 Total Accounts: {item['total_accounts']}\n"
+                f"💰 Amount: {item['amount']:.2f} USDT\n"
+                f"🌍 Countries: {len(item['countries'])}\n\n"
+                "📊 Report: /total",
+                reply_markup=MAIN_KEYBOARD,
+            )
+        except sqlite3.Error:
+            await message.reply_text("❌ Database Error! Save করা যায়নি।")
+
+        return
+
+    # Old calculation list
+    items = parse_lists(text)
+
+    if not items:
+        await message.reply_text(
+            "❌ List বুঝতে পারিনি। সঠিক List আবার পাঠাও।"
+        )
+        return
+
+    try:
+        save_old_list(user.id, items)
+        save_submission(user, "OLD CALCULATION", text)
+
+        await message.reply_text(
+            f"✅ {len(items)} টি List যোগ হয়েছে।\n"
+            "📊 হিসাব দেখতে /total দাও।",
+            reply_markup=MAIN_KEYBOARD,
+        )
+    except sqlite3.Error:
+        await message.reply_text("❌ Database Error!")
+
+
+# =========================================================
+# MAIN
+# =========================================================
+
+def main():
+    init_db()
+
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("total", total))
+    app.add_handler(CommandHandler("source", source))
+    app.add_handler(CommandHandler("country", country))
+    app.add_handler(CommandHandler("reset", reset))
+    app.add_handler(CommandHandler("admin", admin))
+
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+            receive_message,
+        )
+    )
+
+    print("Smart Calculation Bot is running...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
