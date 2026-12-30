@@ -5,6 +5,7 @@ import ssl
 import logging
 import queue
 import threading
+import time
 
 logging.basicConfig(level=logging.INFO)
 from contextlib import contextmanager
@@ -581,7 +582,22 @@ def get_user_report_data(target_id):
 
 
 async def run_db(function, *args):
-    return await asyncio.to_thread(function, *args)
+    operation = getattr(function, "__name__", "database_operation")
+    started = time.perf_counter()
+    logging.info("PERF DB_START operation=%s", operation)
+    try:
+        result = await asyncio.to_thread(function, *args)
+        return result
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        logging.info("PERF DB_DONE operation=%s duration_ms=%.1f", operation, elapsed_ms)
+
+
+async def reply_timed(message, text, **kwargs):
+    started = time.perf_counter()
+    await message.reply_text(text, **kwargs)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    logging.info("PERF TELEGRAM_REPLY duration_ms=%.1f", elapsed_ms)
 
 
 # USER COMMANDS
@@ -914,7 +930,12 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Withdrawal list
     if re.search(r"Source\s*[:：]", text, re.IGNORECASE):
+        parse_started = time.perf_counter()
         item = parse_withdrawal(text)
+        logging.info(
+            "PERF PARSE_DONE type=withdrawal duration_ms=%.1f",
+            (time.perf_counter() - parse_started) * 1000,
+        )
 
         if not item:
             await message.reply_text(
@@ -926,7 +947,8 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await run_db(save_withdrawal_and_submission, user, item, text)
 
-            await message.reply_text(
+            await reply_timed(
+                message,
                 "✅ WITHDRAWAL LIST ADDED\n\n"
                 f"🏷 Source: {item['source']}\n"
                 f"👥 Total Accounts: {item['total_accounts']}\n"
@@ -942,7 +964,12 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Old calculation list
+    parse_started = time.perf_counter()
     items = parse_lists(text)
+    logging.info(
+        "PERF PARSE_DONE type=old_calculation duration_ms=%.1f",
+        (time.perf_counter() - parse_started) * 1000,
+    )
 
     if not items:
         await message.reply_text(
@@ -953,7 +980,8 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await run_db(save_old_list_and_submission, user, items, text)
 
-        await message.reply_text(
+        await reply_timed(
+            message,
             f"✅ {len(items)} টি List যোগ হয়েছে।\n"
             "📊 হিসাব দেখতে /total দাও।",
             reply_markup=MAIN_KEYBOARD,
