@@ -1,4 +1,5 @@
 import os
+import asyncio
 import re
 import ssl
 import logging
@@ -128,10 +129,10 @@ class PgConnection:
 
 # Reuse a small number of PostgreSQL connections instead of opening a new
 # TLS/database connection for every Telegram command. This reduces overhead.
-_DB_POOL = queue.LifoQueue(maxsize=3)
+_DB_POOL = queue.LifoQueue(maxsize=5)
 _DB_POOL_LOCK = threading.Lock()
 _DB_POOL_CREATED = 0
-_DB_POOL_MAX = 3
+_DB_POOL_MAX = 5
 
 def _new_db_connection():
     parsed = urlparse(DATABASE_URL)
@@ -179,17 +180,17 @@ def get_db():
         yield conn
         conn.commit()
     except Exception:
+        reusable = False
         try:
             conn.rollback()
         except Exception:
-            reusable = False
-        if not reusable:
-            try:
-                raw.close()
-            except Exception:
-                pass
-            with _DB_POOL_LOCK:
-                _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
+            pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+        with _DB_POOL_LOCK:
+            _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
         raise
     finally:
         if reusable:
@@ -250,6 +251,12 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL
+            )
+        """)
 
         cur.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS old_calculations_user_name
@@ -292,6 +299,27 @@ def init_db():
                 )
             """)
 
+        reset_requested = os.getenv("RESET_DATA_ONCE", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if reset_requested:
+            cur.execute("""
+                SELECT setting_value FROM bot_settings
+                WHERE setting_key = 'fresh_start_reset_v1'
+            """)
+            if not cur.fetchone():
+                cur.execute("""
+                    TRUNCATE TABLE countries, withdrawals,
+                        old_calculations, submissions RESTART IDENTITY
+                """)
+                cur.execute("""
+                    INSERT INTO bot_settings (setting_key, setting_value)
+                    VALUES ('fresh_start_reset_v1', 'done')
+                    ON CONFLICT (setting_key)
+                    DO UPDATE SET setting_value = EXCLUDED.setting_value
+                """)
+                logging.warning("One-time fresh-start data reset completed.")
+
 
 # =========================================================
 # OLD CALCULATION PARSER
@@ -315,7 +343,7 @@ def parse_lists(text):
     return results
 
 
-def save_old_list(user_id, items):
+def save_old_list_and_submission(user, items, raw_text):
     with get_db() as conn:
         for name, count in items:
             conn.execute("""
@@ -325,10 +353,16 @@ def save_old_list(user_id, items):
                 DO UPDATE SET
                     lists = old_calculations.lists + 1,
                     total = old_calculations.total + EXCLUDED.total
-            """, (user_id, name, count))
+            """, (user.id, name, count))
+
+        conn.execute("""
+            INSERT INTO submissions
+                (user_id, first_name, username, submission_type, raw_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user.id, user.first_name or "Unknown", user.username,
+              "OLD CALCULATION", raw_text))
 
 
-# =========================================================
 # WITHDRAWAL PARSER
 # Supports Telegram forwarded text and captions.
 # =========================================================
@@ -407,35 +441,149 @@ def parse_withdrawal(text):
         return None
 
 
-def save_withdrawal(user_id, item):
+def save_withdrawal_and_submission(user, item, raw_text):
     with get_db() as conn:
         cursor = conn.execute("""
-            INSERT INTO withdrawals
-                (user_id, source, amount, total_accounts)
+            INSERT INTO withdrawals (user_id, source, amount, total_accounts)
             VALUES (?, ?, ?, ?)
-        """, (
-            user_id,
-            item["source"],
-            str(item["amount"]),
-            item["total_accounts"],
-        ))
-
+        """, (user.id, item["source"], str(item["amount"]), item["total_accounts"]))
         withdrawal_id = cursor.lastrowid
 
         for country in item["countries"]:
             conn.execute("""
-                INSERT INTO countries
-                    (withdrawal_id, country, code, accounts)
+                INSERT INTO countries (withdrawal_id, country, code, accounts)
                 VALUES (?, ?, ?, ?)
-            """, (
-                withdrawal_id,
-                country["country"],
-                country["code"],
-                country["accounts"],
-            ))
+            """, (withdrawal_id, country["country"], country["code"], country["accounts"]))
+
+        conn.execute("""
+            INSERT INTO submissions
+                (user_id, first_name, username, submission_type, raw_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user.id, user.first_name or "Unknown", user.username,
+              "WITHDRAWAL", raw_text))
 
 
-# =========================================================
+def get_total_report_data(user_id):
+    with get_db() as conn:
+        old_rows = conn.execute("""
+            SELECT name, lists, total FROM old_calculations
+            WHERE user_id = ? ORDER BY name
+        """, (user_id,)).fetchall()
+        withdrawal_summary = conn.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total_accounts), 0),
+                   COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
+            FROM withdrawals WHERE user_id = ?
+        """, (user_id,)).fetchone()
+        source_rows = conn.execute("""
+            SELECT source, COUNT(*), COALESCE(SUM(total_accounts), 0),
+                   COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
+            FROM withdrawals WHERE user_id = ?
+            GROUP BY source ORDER BY source
+        """, (user_id,)).fetchall()
+        country_rows = conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts)
+            FROM countries c JOIN withdrawals w ON w.id = c.withdrawal_id
+            WHERE w.user_id = ?
+            GROUP BY c.country, c.code ORDER BY c.country
+        """, (user_id,)).fetchall()
+    return old_rows, withdrawal_summary, source_rows, country_rows
+
+
+def get_source_report_data(user_id):
+    with get_db() as conn:
+        return conn.execute("""
+            SELECT source, COUNT(*), COALESCE(SUM(total_accounts), 0),
+                   COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
+            FROM withdrawals WHERE user_id = ?
+            GROUP BY source ORDER BY source
+        """, (user_id,)).fetchall()
+
+
+def get_country_report_data(user_id):
+    with get_db() as conn:
+        return conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts),
+                   COUNT(DISTINCT c.withdrawal_id)
+            FROM countries c JOIN withdrawals w ON w.id = c.withdrawal_id
+            WHERE w.user_id = ?
+            GROUP BY c.country, c.code ORDER BY c.country
+        """, (user_id,)).fetchall()
+
+
+def reset_user_data(user_id):
+    with get_db() as conn:
+        conn.execute("""
+            DELETE FROM countries
+            WHERE withdrawal_id IN (
+                SELECT id FROM withdrawals WHERE user_id = ?
+            )
+        """, (user_id,))
+        conn.execute("DELETE FROM old_calculations WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM withdrawals WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM submissions WHERE user_id = ?", (user_id,))
+
+
+def get_admin_users_data():
+    with get_db() as conn:
+        return conn.execute("""
+            SELECT user_id, MAX(first_name), MAX(username), COUNT(*)
+            FROM submissions GROUP BY user_id ORDER BY user_id
+        """).fetchall()
+
+
+def get_submission_page_data(offset):
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT id, user_id, first_name, username,
+                   submission_type, raw_text, created_at
+            FROM submissions ORDER BY id DESC LIMIT 5 OFFSET ?
+        """, (offset,)).fetchall()
+        total_count = conn.execute(
+            "SELECT COUNT(*) FROM submissions"
+        ).fetchone()[0]
+    return rows, total_count
+
+
+def get_admin_sources_data():
+    with get_db() as conn:
+        return conn.execute("""
+            SELECT source, COUNT(*), SUM(total_accounts),
+                   SUM(CAST(amount AS NUMERIC))
+            FROM withdrawals GROUP BY source ORDER BY source
+        """).fetchall()
+
+
+def get_admin_countries_data():
+    with get_db() as conn:
+        return conn.execute("""
+            SELECT c.country, c.code, SUM(c.accounts)
+            FROM countries c JOIN withdrawals w ON w.id = c.withdrawal_id
+            GROUP BY c.country, c.code ORDER BY c.country
+        """).fetchall()
+
+
+def get_user_report_data(target_id):
+    with get_db() as conn:
+        old_total = conn.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total), 0)
+            FROM old_calculations WHERE user_id = ?
+        """, (target_id,)).fetchone()
+        withdrawal = conn.execute("""
+            SELECT COUNT(*), COALESCE(SUM(total_accounts), 0),
+                   COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
+            FROM withdrawals WHERE user_id = ?
+        """, (target_id,)).fetchone()
+        profile = conn.execute("""
+            SELECT first_name, username FROM submissions
+            WHERE user_id = ? ORDER BY id DESC LIMIT 1
+        """, (target_id,)).fetchone()
+    return old_total, withdrawal, profile
+
+
+async def run_db(function, *args):
+    return await asyncio.to_thread(function, *args)
+
+
 # USER COMMANDS
 # =========================================================
 
@@ -459,156 +607,71 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def total(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    old_rows, withdrawal_summary, source_rows, country_rows = await run_db(
+        get_total_report_data, uid
+    )
 
-    with get_db() as conn:
-        old_rows = conn.execute("""
-            SELECT name, lists, total
-            FROM old_calculations
-            WHERE user_id = ?
-            ORDER BY name
-        """, (uid,)).fetchall()
-
-        withdrawals = conn.execute("""
-            SELECT source, amount, total_accounts
-            FROM withdrawals
-            WHERE user_id = ?
-            ORDER BY id
-        """, (uid,)).fetchall()
-
-        country_rows = conn.execute("""
-            SELECT c.country, c.code, SUM(c.accounts)
-            FROM countries c
-            JOIN withdrawals w ON w.id = c.withdrawal_id
-            WHERE w.user_id = ?
-            GROUP BY c.country, c.code
-            ORDER BY c.country
-        """, (uid,)).fetchall()
-
-    if not old_rows and not withdrawals:
+    if not old_rows and not withdrawal_summary[0]:
         await update.effective_message.reply_text(
-            "❌ কোনো হিসাব পাওয়া যায়নি।",
-            reply_markup=MAIN_KEYBOARD,
+            "❌ কোনো হিসাব পাওয়া যায়নি।", reply_markup=MAIN_KEYBOARD
         )
         return
 
     report = "🧮 SMART CALCULATION REPORT\n\n"
-
     if old_rows:
         old_lists = sum(row[1] for row in old_rows)
         old_total = sum(row[2] for row in old_rows)
-
         report += "📋 OLD CALCULATION\n\n"
         for name, lists, amount in old_rows:
-            report += (
-                f"👤 {name}\n"
-                f"📋 Lists: {lists}\n"
-                f"✅ Total: {amount}\n\n"
-            )
+            report += f"👤 {name}\n📋 Lists: {lists}\n✅ Total: {amount}\n\n"
+        report += f"Old Total Lists: {old_lists}\nOld Grand Total: {old_total}\n\n"
 
+    total_lists, total_accounts, total_amount = withdrawal_summary
+    if total_lists:
+        report += "━━━━━━━━━━━━━━━━━━\n💰 WITHDRAWAL CALCULATION\n\n"
         report += (
-            f"Old Total Lists: {old_lists}\n"
-            f"Old Grand Total: {old_total}\n\n"
-        )
-
-    if withdrawals:
-        total_accounts = sum(row[2] for row in withdrawals)
-        total_amount = sum(
-            (Decimal(row[1]) for row in withdrawals),
-            Decimal("0"),
-        )
-
-        source_map = {}
-        for source_name, amount, accounts in withdrawals:
-            if source_name not in source_map:
-                source_map[source_name] = {
-                    "lists": 0,
-                    "accounts": 0,
-                    "amount": Decimal("0"),
-                }
-
-            source_map[source_name]["lists"] += 1
-            source_map[source_name]["accounts"] += accounts
-            source_map[source_name]["amount"] += Decimal(amount)
-
-        report += "━━━━━━━━━━━━━━━━━━\n"
-        report += "💰 WITHDRAWAL CALCULATION\n\n"
-        report += (
-            f"📋 Total Lists: {len(withdrawals)}\n"
+            f"📋 Total Lists: {total_lists}\n"
             f"👥 Total Accounts: {total_accounts}\n"
-            f"💰 Total Amount: {total_amount:.2f} USDT\n\n"
+            f"💰 Total Amount: {Decimal(total_amount):.2f} USDT\n\n"
         )
-
         report += "🏷 SOURCE DETAILS\n"
-        for source_name, data in sorted(source_map.items()):
+        for source_name, lists, accounts, amount in source_rows:
             report += (
-                f"• {source_name}: {data['lists']} Lists, "
-                f"{data['accounts']} Accounts, "
-                f"{data['amount']:.2f} USDT\n"
+                f"• {source_name}: {lists} Lists, {accounts} Accounts, "
+                f"{Decimal(amount):.2f} USDT\n"
             )
-
         report += "\n🌍 COUNTRY DETAILS\n"
         for name, code, accounts in country_rows:
             report += f"• {name} ({code}): {accounts} Accounts\n"
 
-    # Telegram message length limit safety
     for start_index in range(0, len(report), 3900):
         await update.effective_message.reply_text(
-            report[start_index:start_index + 3900],
-            reply_markup=MAIN_KEYBOARD,
+            report[start_index:start_index + 3900], reply_markup=MAIN_KEYBOARD
         )
 
 
 async def source(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT source, COUNT(*), SUM(total_accounts)
-            FROM withdrawals
-            WHERE user_id = ?
-            GROUP BY source
-            ORDER BY source
-        """, (uid,)).fetchall()
-
-        amount_rows = conn.execute("""
-            SELECT source, amount
-            FROM withdrawals
-            WHERE user_id = ?
-        """, (uid,)).fetchall()
+    rows = await run_db(get_source_report_data, uid)
 
     if not rows:
         await update.effective_message.reply_text("❌ কোনো Source পাওয়া যায়নি।")
         return
 
-    amount_map = {}
-    for name, amount in amount_rows:
-        amount_map[name] = amount_map.get(name, Decimal("0")) + Decimal(amount)
-
     report = "🏷 SOURCE WISE REPORT\n\n"
-    for name, lists, accounts in rows:
+    for name, lists, accounts, amount in rows:
         report += (
             f"🔹 Source: {name}\n"
             f"📋 Lists: {lists}\n"
             f"👥 Accounts: {accounts}\n"
-            f"💰 Amount: {amount_map[name]:.2f} USDT\n\n"
+            f"💰 Amount: {Decimal(amount):.2f} USDT\n\n"
         )
-
     await update.effective_message.reply_text(report[:3900])
 
 
 async def country(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT c.country, c.code, SUM(c.accounts),
-                   COUNT(DISTINCT c.withdrawal_id)
-            FROM countries c
-            JOIN withdrawals w ON w.id = c.withdrawal_id
-            WHERE w.user_id = ?
-            GROUP BY c.country, c.code
-            ORDER BY c.country
-        """, (uid,)).fetchall()
+    rows = await run_db(get_country_report_data, uid)
 
     if not rows:
         await update.effective_message.reply_text("❌ কোনো Country পাওয়া যায়নি।")
@@ -622,26 +685,12 @@ async def country(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📋 Lists: {lists}\n"
             f"👥 Accounts: {accounts}\n\n"
         )
-
     await update.effective_message.reply_text(report[:3900])
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
-
-    with get_db() as conn:
-        # Delete child country rows first; migrated Neon tables may not
-        # have the original SQLite foreign-key cascade constraint.
-        conn.execute("""
-            DELETE FROM countries
-            WHERE withdrawal_id IN (
-                SELECT id FROM withdrawals WHERE user_id = ?
-            )
-        """, (uid,))
-        conn.execute("DELETE FROM old_calculations WHERE user_id = ?", (uid,))
-        conn.execute("DELETE FROM withdrawals WHERE user_id = ?", (uid,))
-        conn.execute("DELETE FROM submissions WHERE user_id = ?", (uid,))
-
+    await run_db(reset_user_data, uid)
     await update.effective_message.reply_text(
         "🔄 ALL YOUR CALCULATIONS RESET\n\n"
         "✅ Old Calculation Cleared\n"
@@ -649,14 +698,6 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "✅ Your Submission History Cleared",
         reply_markup=MAIN_KEYBOARD,
     )
-
-
-# =========================================================
-# ADMIN FUNCTIONS
-# =========================================================
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID
 
 
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -673,19 +714,10 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT user_id, MAX(first_name), MAX(username), COUNT(*)
-            FROM submissions
-            GROUP BY user_id
-            ORDER BY user_id
-        """).fetchall()
-
+    rows = await run_db(get_admin_users_data)
     if not rows:
         await update.effective_message.reply_text("এখনো কোনো submission পাওয়া যায়নি।")
         return
-
     report = f"👥 ALL USERS: {len(rows)}\n\n"
     for uid, name, username, count in rows:
         report += (
@@ -694,11 +726,9 @@ async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Username: @{username if username else 'None'}\n"
             f"Submissions: {count}\n\n"
         )
-
     for index in range(0, len(report), 3900):
         await update.effective_message.reply_text(
-            report[index:index + 3900],
-            reply_markup=ADMIN_KEYBOARD,
+            report[index:index + 3900], reply_markup=ADMIN_KEYBOARD
         )
 
 
@@ -713,33 +743,15 @@ async def admin_submissions(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_submission_page(update, context):
     page = context.user_data.get("admin_page", 0)
     offset = page * 5
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT id, user_id, first_name, username,
-                   submission_type, raw_text, created_at
-            FROM submissions
-            ORDER BY id DESC
-            LIMIT 5 OFFSET ?
-        """, (offset,)).fetchall()
-
-        total_count = conn.execute(
-            "SELECT COUNT(*) FROM submissions"
-        ).fetchone()[0]
+    rows, total_count = await run_db(get_submission_page_data, offset)
 
     if not rows:
         await update.effective_message.reply_text(
-            "এই পৃষ্ঠায় আর কোনো submission নেই।",
-            reply_markup=PAGE_KEYBOARD,
+            "এই পৃষ্ঠায় আর কোনো submission নেই।", reply_markup=PAGE_KEYBOARD
         )
         return
 
-    report = (
-        f"📩 ALL SUBMISSIONS\n"
-        f"Page: {page + 1}\n"
-        f"Total Records: {total_count}\n\n"
-    )
-
+    report = f"📩 ALL SUBMISSIONS\nPage: {page + 1}\nTotal Records: {total_count}\n\n"
     for sid, uid, name, username, kind, raw, created in rows:
         report += (
             "━━━━━━━━━━━━━━━━━━\n"
@@ -751,66 +763,35 @@ async def show_submission_page(update, context):
             f"Date: {created}\n\n"
             f"SUBMITTED LIST:\n{raw[:500]}\n\n"
         )
-
-    await update.effective_message.reply_text(
-        report[:3900],
-        reply_markup=PAGE_KEYBOARD,
-    )
+    await update.effective_message.reply_text(report[:3900], reply_markup=PAGE_KEYBOARD)
 
 
 async def admin_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT source, COUNT(*), SUM(total_accounts), SUM(CAST(amount AS REAL))
-            FROM withdrawals
-            GROUP BY source
-            ORDER BY source
-        """).fetchall()
-
+    rows = await run_db(get_admin_sources_data)
     if not rows:
         await update.effective_message.reply_text("কোনো Source data নেই।")
         return
-
     report = "🏷 ALL SOURCE DETAILS\n\n"
     for name, lists, accounts, amount in rows:
         report += (
-            f"Source: {name}\n"
-            f"Lists: {lists}\n"
-            f"Accounts: {accounts}\n"
-            f"Amount: {amount or 0:.2f} USDT\n\n"
+            f"Source: {name}\nLists: {lists}\nAccounts: {accounts}\n"
+            f"Amount: {Decimal(amount or 0):.2f} USDT\n\n"
         )
-
     await update.effective_message.reply_text(report[:3900])
 
 
 async def admin_countries(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-
-    with get_db() as conn:
-        rows = conn.execute("""
-            SELECT c.country, c.code, SUM(c.accounts)
-            FROM countries c
-            JOIN withdrawals w ON w.id = c.withdrawal_id
-            GROUP BY c.country, c.code
-            ORDER BY c.country
-        """).fetchall()
-
+    rows = await run_db(get_admin_countries_data)
     if not rows:
         await update.effective_message.reply_text("কোনো Country data নেই।")
         return
-
     report = "🌍 ALL COUNTRY DETAILS\n\n"
     for name, code, accounts in rows:
-        report += (
-            f"Country: {name}\n"
-            f"Code: {code}\n"
-            f"Accounts: {accounts}\n\n"
-        )
-
+        report += f"Country: {name}\nCode: {code}\nAccounts: {accounts}\n\n"
     await update.effective_message.reply_text(report[:3900])
 
 
@@ -826,25 +807,7 @@ async def admin_user_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def show_user_report(update, target_id):
-    with get_db() as conn:
-        old_total = conn.execute("""
-            SELECT COUNT(*), COALESCE(SUM(total), 0)
-            FROM old_calculations WHERE user_id = ?
-        """, (target_id,)).fetchone()
-
-        withdrawal = conn.execute("""
-            SELECT COUNT(*), COALESCE(SUM(total_accounts), 0),
-                   COALESCE(SUM(CAST(amount AS REAL)), 0)
-            FROM withdrawals WHERE user_id = ?
-        """, (target_id,)).fetchone()
-
-        profile = conn.execute("""
-            SELECT first_name, username
-            FROM submissions
-            WHERE user_id = ?
-            ORDER BY id DESC LIMIT 1
-        """, (target_id,)).fetchone()
-
+    old_total, withdrawal, profile = await run_db(get_user_report_data, target_id)
     report = (
         "👤 USER WISE REPORT\n\n"
         f"User ID: {target_id}\n"
@@ -854,33 +817,10 @@ async def show_user_report(update, target_id):
         f"Old Grand Total: {old_total[1]}\n\n"
         f"Withdrawal Lists: {withdrawal[0]}\n"
         f"Withdrawal Accounts: {withdrawal[1]}\n"
-        f"Withdrawal Amount: {withdrawal[2]:.2f} USDT\n"
+        f"Withdrawal Amount: {Decimal(withdrawal[2]):.2f} USDT"
     )
+    await update.effective_message.reply_text(report, reply_markup=ADMIN_KEYBOARD)
 
-    await update.effective_message.reply_text(
-        report,
-        reply_markup=ADMIN_KEYBOARD,
-    )
-
-
-def save_submission(user, submission_type, raw_text):
-    with get_db() as conn:
-        conn.execute("""
-            INSERT INTO submissions
-                (user_id, first_name, username, submission_type, raw_text)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            user.id,
-            user.first_name or "Unknown",
-            user.username,
-            submission_type,
-            raw_text,
-        ))
-
-
-# =========================================================
-# BUTTONS + INCOMING LISTS
-# =========================================================
 
 async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
@@ -984,8 +924,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            save_withdrawal(user.id, item)
-            save_submission(user, "WITHDRAWAL", text)
+            await run_db(save_withdrawal_and_submission, user, item, text)
 
             await message.reply_text(
                 "✅ WITHDRAWAL LIST ADDED\n\n"
@@ -1012,8 +951,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        save_old_list(user.id, items)
-        save_submission(user, "OLD CALCULATION", text)
+        await run_db(save_old_list_and_submission, user, items, text)
 
         await message.reply_text(
             f"✅ {len(items)} টি List যোগ হয়েছে।\n"
