@@ -2,6 +2,8 @@ import os
 import re
 import ssl
 import logging
+import queue
+import threading
 
 logging.basicConfig(level=logging.INFO)
 from contextlib import contextmanager
@@ -124,30 +126,82 @@ class PgConnection:
         self.raw.close()
 
 
-@contextmanager
-def get_db():
+# Reuse a small number of PostgreSQL connections instead of opening a new
+# TLS/database connection for every Telegram command. This reduces overhead.
+_DB_POOL = queue.LifoQueue(maxsize=3)
+_DB_POOL_LOCK = threading.Lock()
+_DB_POOL_CREATED = 0
+_DB_POOL_MAX = 3
+
+def _new_db_connection():
     parsed = urlparse(DATABASE_URL)
     if parsed.scheme not in ("postgres", "postgresql"):
         raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL")
-
-    raw = pg8000.dbapi.connect(
+    return pg8000.dbapi.connect(
         user=unquote(parsed.username or ""),
         password=unquote(parsed.password or ""),
         host=parsed.hostname,
         port=parsed.port or 5432,
         database=(parsed.path or "/").lstrip("/"),
         ssl_context=ssl.create_default_context(),
-        timeout=30,
+        timeout=12,
     )
+
+@contextmanager
+def get_db():
+    global _DB_POOL_CREATED
+    raw = None
+    pooled = False
+    try:
+        raw = _DB_POOL.get_nowait()
+        pooled = True
+    except queue.Empty:
+        with _DB_POOL_LOCK:
+            if _DB_POOL_CREATED < _DB_POOL_MAX:
+                _DB_POOL_CREATED += 1
+                create_new = True
+            else:
+                create_new = False
+        if create_new:
+            try:
+                raw = _new_db_connection()
+            except Exception:
+                with _DB_POOL_LOCK:
+                    _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
+                raise
+        else:
+            raw = _DB_POOL.get(timeout=12)
+            pooled = True
+
     conn = PgConnection(raw)
+    reusable = True
     try:
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            reusable = False
+        if not reusable:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            with _DB_POOL_LOCK:
+                _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
         raise
     finally:
-        conn.close()
+        if reusable:
+            try:
+                _DB_POOL.put_nowait(raw)
+            except queue.Full:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+                with _DB_POOL_LOCK:
+                    _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
 
 
 def init_db():
@@ -202,6 +256,13 @@ def init_db():
             ON old_calculations(user_id, name)
         """)
 
+        # Indexes keep per-user reports and admin history queries responsive.
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_old_calculations_user ON old_calculations(user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_withdrawals_user ON withdrawals(user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_countries_withdrawal ON countries(withdrawal_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_user_id ON submissions(user_id, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_submissions_id_desc ON submissions(id DESC)")
+
         # Attach sequences to existing imported tables and preserve current IDs.
         for table in (
             "old_calculations",
@@ -254,31 +315,17 @@ def parse_lists(text):
     return results
 
 
-def save_old_list(user_id, items, user=None, raw_text=None):
-    """Save the calculation and its admin submission in one transaction."""
+def save_old_list(user_id, items):
     with get_db() as conn:
         for name, count in items:
             conn.execute("""
                 INSERT INTO old_calculations (user_id, name, lists, total)
                 VALUES (?, ?, 1, ?)
-                ON CONFLICT (user_id, name)
+                ON CONFLICT(user_id, name)
                 DO UPDATE SET
-                    lists = old_calculations.lists + 1,
-                    total = old_calculations.total + EXCLUDED.total
+                    lists = lists + 1,
+                    total = total + excluded.total
             """, (user_id, name, count))
-
-        if user is not None:
-            conn.execute("""
-                INSERT INTO submissions
-                    (user_id, first_name, username, submission_type, raw_text)
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                user.id,
-                user.first_name or "Unknown",
-                user.username,
-                "OLD CALCULATION",
-                raw_text or "",
-            ))
 
 
 # =========================================================
@@ -360,8 +407,7 @@ def parse_withdrawal(text):
         return None
 
 
-def save_withdrawal(user_id, item, user=None, raw_text=None):
-    """Save withdrawal, country rows and submission atomically."""
+def save_withdrawal(user_id, item):
     with get_db() as conn:
         cursor = conn.execute("""
             INSERT INTO withdrawals
@@ -375,8 +421,6 @@ def save_withdrawal(user_id, item, user=None, raw_text=None):
         ))
 
         withdrawal_id = cursor.lastrowid
-        if withdrawal_id is None:
-            raise RuntimeError("PostgreSQL did not return the new withdrawal ID")
 
         for country in item["countries"]:
             conn.execute("""
@@ -388,19 +432,6 @@ def save_withdrawal(user_id, item, user=None, raw_text=None):
                 country["country"],
                 country["code"],
                 country["accounts"],
-            ))
-
-        if user is not None:
-            conn.execute("""
-                INSERT INTO submissions
-                    (user_id, first_name, username, submission_type, raw_text)
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                user.id,
-                user.first_name or "Unknown",
-                user.username,
-                "WITHDRAWAL",
-                raw_text or "",
             ))
 
 
@@ -832,6 +863,21 @@ async def show_user_report(update, target_id):
     )
 
 
+def save_submission(user, submission_type, raw_text):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO submissions
+                (user_id, first_name, username, submission_type, raw_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            user.id,
+            user.first_name or "Unknown",
+            user.username,
+            submission_type,
+            raw_text,
+        ))
+
+
 # =========================================================
 # BUTTONS + INCOMING LISTS
 # =========================================================
@@ -938,7 +984,8 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            save_withdrawal(user.id, item, user, text)
+            save_withdrawal(user.id, item)
+            save_submission(user, "WITHDRAWAL", text)
 
             await message.reply_text(
                 "✅ WITHDRAWAL LIST ADDED\n\n"
@@ -965,7 +1012,8 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        save_old_list(user.id, items, user, text)
+        save_old_list(user.id, items)
+        save_submission(user, "OLD CALCULATION", text)
 
         await message.reply_text(
             f"✅ {len(items)} টি List যোগ হয়েছে।\n"
@@ -982,11 +1030,9 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =========================================================
 
 def main():
-    logging.info("Initializing PostgreSQL database")
     init_db()
-    logging.info("PostgreSQL database initialization completed")
 
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).concurrent_updates(16).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("total", total))
