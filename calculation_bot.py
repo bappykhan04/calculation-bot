@@ -1,6 +1,9 @@
 import os
 import re
 import ssl
+import logging
+
+logging.basicConfig(level=logging.INFO)
 from contextlib import contextmanager
 from urllib.parse import urlparse, unquote
 
@@ -799,6 +802,21 @@ async def show_user_report(update, target_id):
     )
 
 
+def save_submission(user, submission_type, raw_text):
+    with get_db() as conn:
+        conn.execute("""
+            INSERT INTO submissions
+                (user_id, first_name, username, submission_type, raw_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            user.id,
+            user.first_name or "Unknown",
+            user.username,
+            submission_type,
+            raw_text,
+        ))
+
+
 # =========================================================
 # BUTTONS + INCOMING LISTS
 # =========================================================
@@ -918,6 +936,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=MAIN_KEYBOARD,
             )
         except Exception:
+            logging.exception("Failed to save withdrawal submission")
             await message.reply_text("❌ Database Error! Save করা যায়নি।")
 
         return
@@ -941,6 +960,7 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=MAIN_KEYBOARD,
         )
     except Exception:
+        logging.exception("Failed to save old calculation submission")
         await message.reply_text("❌ Database Error!")
 
 
