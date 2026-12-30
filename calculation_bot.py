@@ -323,8 +323,8 @@ def save_old_list(user_id, items):
                 VALUES (?, ?, 1, ?)
                 ON CONFLICT(user_id, name)
                 DO UPDATE SET
-                    lists = lists + 1,
-                    total = total + excluded.total
+                    lists = old_calculations.lists + 1,
+                    total = old_calculations.total + EXCLUDED.total
             """, (user_id, name, count))
 
 
