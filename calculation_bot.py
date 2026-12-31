@@ -384,16 +384,28 @@ def parse_lists(text):
 
 
 def save_old_list_and_submission(user, items, raw_text):
+    # Combine repeated names before one multi-row UPSERT. This preserves the
+    # original behavior: each occurrence counts as one list and totals add up.
+    aggregated = {}
+    for name, count in items:
+        previous_lists, previous_total = aggregated.get(name, (0, 0))
+        aggregated[name] = (previous_lists + 1, previous_total + count)
+
     with get_db() as conn:
-        for name, count in items:
-            conn.execute("""
+        if aggregated:
+            rows = [(user.id, name, lists, total)
+                    for name, (lists, total) in aggregated.items()]
+            values_sql = ", ".join(["(?, ?, ?, ?)"] * len(rows))
+            params = tuple(value for row in rows for value in row)
+            sql = """
                 INSERT INTO old_calculations (user_id, name, lists, total)
-                VALUES (?, ?, 1, ?)
+                VALUES __VALUES_SQL__
                 ON CONFLICT(user_id, name)
                 DO UPDATE SET
-                    lists = old_calculations.lists + 1,
+                    lists = old_calculations.lists + EXCLUDED.lists,
                     total = old_calculations.total + EXCLUDED.total
-            """, (user.id, name, count))
+            """.replace("__VALUES_SQL__", values_sql)
+            conn.execute(sql, params)
 
         conn.execute("""
             INSERT INTO submissions
@@ -489,11 +501,22 @@ def save_withdrawal_and_submission(user, item, raw_text):
         """, (user.id, item["source"], str(item["amount"]), item["total_accounts"]))
         withdrawal_id = cursor.lastrowid
 
-        for country in item["countries"]:
-            conn.execute("""
+        countries = item["countries"]
+        if countries:
+            values_sql = ", ".join(["(?, ?, ?, ?)"] * len(countries))
+            params = tuple(
+                value
+                for country in countries
+                for value in (
+                    withdrawal_id, country["country"],
+                    country["code"], country["accounts"]
+                )
+            )
+            sql = """
                 INSERT INTO countries (withdrawal_id, country, code, accounts)
-                VALUES (?, ?, ?, ?)
-            """, (withdrawal_id, country["country"], country["code"], country["accounts"]))
+                VALUES __VALUES_SQL__
+            """.replace("__VALUES_SQL__", values_sql)
+            conn.execute(sql, params)
 
         conn.execute("""
             INSERT INTO submissions
@@ -509,11 +532,6 @@ def get_total_report_data(user_id):
             SELECT name, lists, total FROM old_calculations
             WHERE user_id = ? ORDER BY name
         """, (user_id,)).fetchall()
-        withdrawal_summary = conn.execute("""
-            SELECT COUNT(*), COALESCE(SUM(total_accounts), 0),
-                   COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
-            FROM withdrawals WHERE user_id = ?
-        """, (user_id,)).fetchone()
         source_rows = conn.execute("""
             SELECT source, COUNT(*), COALESCE(SUM(total_accounts), 0),
                    COALESCE(SUM(CAST(amount AS NUMERIC)), 0)
@@ -526,6 +544,14 @@ def get_total_report_data(user_id):
             WHERE w.user_id = ?
             GROUP BY c.country, c.code ORDER BY c.country
         """, (user_id,)).fetchall()
+
+    # Grouped source totals equal the overall withdrawal totals, so no
+    # separate summary query is needed.
+    withdrawal_summary = (
+        sum(row[1] for row in source_rows),
+        sum(row[2] for row in source_rows),
+        sum((row[3] for row in source_rows), Decimal("0")),
+    )
     return old_rows, withdrawal_summary, source_rows, country_rows
 
 
@@ -552,15 +578,34 @@ def get_country_report_data(user_id):
 
 def reset_user_data(user_id):
     with get_db() as conn:
+        # One data-modifying CTE replaces four separate DELETE round trips.
         conn.execute("""
-            DELETE FROM countries
-            WHERE withdrawal_id IN (
+            WITH target_withdrawals AS MATERIALIZED (
                 SELECT id FROM withdrawals WHERE user_id = ?
+            ),
+            deleted_countries AS (
+                DELETE FROM countries
+                WHERE withdrawal_id IN (SELECT id FROM target_withdrawals)
+                RETURNING id
+            ),
+            deleted_old_calculations AS (
+                DELETE FROM old_calculations WHERE user_id = ?
+                RETURNING id
+            ),
+            deleted_withdrawals AS (
+                DELETE FROM withdrawals WHERE user_id = ?
+                RETURNING id
+            ),
+            deleted_submissions AS (
+                DELETE FROM submissions WHERE user_id = ?
+                RETURNING id
             )
-        """, (user_id,))
-        conn.execute("DELETE FROM old_calculations WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM withdrawals WHERE user_id = ?", (user_id,))
-        conn.execute("DELETE FROM submissions WHERE user_id = ?", (user_id,))
+            SELECT
+                (SELECT COUNT(*) FROM deleted_countries),
+                (SELECT COUNT(*) FROM deleted_old_calculations),
+                (SELECT COUNT(*) FROM deleted_withdrawals),
+                (SELECT COUNT(*) FROM deleted_submissions)
+        """, (user_id, user_id, user_id, user_id))
 
 
 def get_admin_users_data():
