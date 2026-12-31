@@ -8,6 +8,8 @@ import threading
 import time
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 from contextlib import contextmanager
 from urllib.parse import urlparse, unquote
 
