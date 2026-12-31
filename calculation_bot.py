@@ -105,11 +105,20 @@ class PgConnection:
             and "RETURNING" not in statement.upper()
         )
 
-        cursor = self.raw.cursor()
-        if is_withdrawal_insert:
-            statement = statement.rstrip().rstrip(";") + " RETURNING id"
+        query_started = time.perf_counter()
+        query_label = " ".join(statement.strip().split())[:100]
+        try:
+            cursor = self.raw.cursor()
+            if is_withdrawal_insert:
+                statement = statement.rstrip().rstrip(";") + " RETURNING id"
 
-        cursor.execute(statement, params)
+            cursor.execute(statement, params)
+        finally:
+            logging.info(
+                "PERF SQL_DONE duration_ms=%.1f query=%s",
+                (time.perf_counter() - query_started) * 1000,
+                query_label,
+            )
 
         lastrowid = None
         if is_withdrawal_insert:
@@ -152,8 +161,10 @@ def _new_db_connection():
 @contextmanager
 def get_db():
     global _DB_POOL_CREATED
+    pool_started = time.perf_counter()
     raw = None
     pooled = False
+    created_new = False
     try:
         raw = _DB_POOL.get_nowait()
         pooled = True
@@ -165,21 +176,47 @@ def get_db():
             else:
                 create_new = False
         if create_new:
+            connect_started = time.perf_counter()
             try:
                 raw = _new_db_connection()
+                created_new = True
+                logging.info(
+                    "PERF DB_CONNECT duration_ms=%.1f",
+                    (time.perf_counter() - connect_started) * 1000,
+                )
             except Exception:
                 with _DB_POOL_LOCK:
                     _DB_POOL_CREATED = max(0, _DB_POOL_CREATED - 1)
+                logging.exception("Database connection creation failed")
                 raise
         else:
+            wait_started = time.perf_counter()
             raw = _DB_POOL.get(timeout=12)
             pooled = True
+            logging.info(
+                "PERF DB_POOL_WAIT duration_ms=%.1f",
+                (time.perf_counter() - wait_started) * 1000,
+            )
+
+    logging.info(
+        "PERF DB_ACQUIRE duration_ms=%.1f pooled=%s new=%s pool_created=%s pool_available=%s",
+        (time.perf_counter() - pool_started) * 1000,
+        pooled,
+        created_new,
+        _DB_POOL_CREATED,
+        _DB_POOL.qsize(),
+    )
 
     conn = PgConnection(raw)
     reusable = True
     try:
         yield conn
+        commit_started = time.perf_counter()
         conn.commit()
+        logging.info(
+            "PERF DB_COMMIT duration_ms=%.1f",
+            (time.perf_counter() - commit_started) * 1000,
+        )
     except Exception:
         reusable = False
         try:
